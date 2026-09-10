@@ -21,15 +21,18 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/actions/actions-runner-controller/apis/actions.github.com/v1alpha1"
 	"github.com/actions/actions-runner-controller/build"
+	"github.com/actions/actions-runner-controller/hash"
 	"github.com/actions/scaleset"
 	"github.com/go-logr/logr"
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
@@ -237,6 +240,14 @@ func (r *AutoscalingRunnerSetReconciler) Reconcile(ctx context.Context, req ctrl
 		return r.updateRunnerScaleSetName(ctx, &autoscalingRunnerSet, log)
 	}
 
+	// Runner scale set labels live in the Actions service, not only in Kubernetes. Record the
+	// desired hash after a successful update so ordinary reconciles do not make an API call.
+	desiredRunnerScaleSetLabelsHash := runnerScaleSetLabelsHash(&autoscalingRunnerSet)
+	if autoscalingRunnerSet.Annotations[AnnotationKeyGitHubRunnerScaleSetLabelsHash] != desiredRunnerScaleSetLabelsHash {
+		log.Info("AutoScalingRunnerSet labels changed. Updating the runner scale set.")
+		return r.updateRunnerScaleSetLabels(ctx, &autoscalingRunnerSet, desiredRunnerScaleSetLabelsHash, log)
+	}
+
 	var ephemeralRunnerSet v1alpha1.EphemeralRunnerSet
 	err := r.Get(
 		ctx,
@@ -293,7 +304,7 @@ func (r *AutoscalingRunnerSetReconciler) Reconcile(ctx context.Context, req ctrl
 			return ctrl.Result{}, nil
 		}
 
-		if ephemeralRunnerSet.Annotations[annotationKeyIntegrityHash] != desired.Annotations[annotationKeyIntegrityHash] {
+		if !ephemeralRunnerSpecsEqual(ephemeralRunnerSet.Spec.EphemeralRunnerSpec, desired.Spec.EphemeralRunnerSpec) {
 			original := ephemeralRunnerSet.DeepCopy()
 			ephemeralRunnerSet.Spec.EphemeralRunnerMetadata = desired.Spec.EphemeralRunnerMetadata
 			ephemeralRunnerSet.Spec.EphemeralRunnerSpec = desired.Spec.EphemeralRunnerSpec
@@ -310,20 +321,14 @@ func (r *AutoscalingRunnerSetReconciler) Reconcile(ctx context.Context, req ctrl
 			return ctrl.Result{}, nil
 		}
 
-		// Merge rather than overwrite so annotations/labels applied by other
-		// controllers or users are preserved. Compare against the merge result so
-		// foreign keys do not make this permanently report "modified".
-		desiredLabels := r.filterAndMergeLabels(ephemeralRunnerSet.Labels, desired.Labels)
-		desiredAnnotations := r.mergeAnnotations(ephemeralRunnerSet.Annotations, desired.Annotations)
-
-		ephemeralRunnerMetadataModified := !cmp.Equal(ephemeralRunnerSet.Spec.EphemeralRunnerMetadata, desired.Spec.EphemeralRunnerMetadata)
-		ephemeralRunnerLabelsModified := !maps.Equal(ephemeralRunnerSet.Labels, desiredLabels)
-		ephemeralRunnerAnnotationsModified := !maps.Equal(ephemeralRunnerSet.Annotations, desiredAnnotations)
-
-		if ephemeralRunnerLabelsModified || ephemeralRunnerAnnotationsModified || ephemeralRunnerMetadataModified {
+		// The EphemeralRunnerSet controller owns the integrity hash and computes it from the
+		// API-normalized spec. Exclude it from metadata reconciliation so nil/empty normalization
+		// cannot make the two controllers overwrite each other's hash indefinitely. Preserve
+		// foreign metadata added by other controllers or users.
+		if !r.ephemeralRunnerSetMetadataEqual(&ephemeralRunnerSet, desired) {
 			original := ephemeralRunnerSet.DeepCopy()
-			ephemeralRunnerSet.Labels = desiredLabels
-			ephemeralRunnerSet.Annotations = desiredAnnotations
+			ephemeralRunnerSet.Labels = r.filterAndMergeLabels(ephemeralRunnerSet.Labels, desired.Labels)
+			ephemeralRunnerSet.Annotations = r.mergeAnnotations(ephemeralRunnerSet.Annotations, annotationsWithoutIntegrityHash(desired.Annotations))
 			ephemeralRunnerSet.Spec.EphemeralRunnerMetadata = desired.Spec.EphemeralRunnerMetadata
 			log.Info("Updating ephemeral runner set metadata to match desired labels and annotations")
 			if err := r.Patch(ctx, &ephemeralRunnerSet, client.MergeFrom(original)); err != nil {
@@ -363,21 +368,13 @@ func (r *AutoscalingRunnerSetReconciler) Reconcile(ctx context.Context, req ctrl
 		log.Error(err, "Failed to get AutoscalingListener resource")
 		return ctrl.Result{}, err
 	default:
-		desired, err := r.newAutoscalingListener(
-			&autoscalingRunnerSet,
-			&ephemeralRunnerSet,
-			r.ControllerNamespace,
-			r.DefaultRunnerScaleSetListenerImage,
-			nil, // TODO: remove
-		)
+		desired, err := r.desiredAutoscalingListener(&autoscalingRunnerSet, &ephemeralRunnerSet)
 		if err != nil {
 			log.Error(err, "Failed to generate AutoscalingListener spec")
 			return ctrl.Result{}, nil
 		}
 
-		if !cmp.Equal(listener.Spec, desired.Spec) ||
-			!cmp.Equal(listener.Labels, desired.Labels) ||
-			!cmp.Equal(listener.Annotations, desired.Annotations) {
+		if !autoscalingListenersEqual(&listener, desired) {
 			log.Info("Deleting AutoscalingListener to re-create with updated spec")
 			if err := r.Delete(ctx, &listener); err != nil {
 				log.Error(err, "Failed to delete AutoscalingListener for re-creation")
@@ -561,36 +558,14 @@ func (r *AutoscalingRunnerSetReconciler) createRunnerScaleSet(ctx context.Contex
 		return ctrl.Result{}, err
 	}
 
+	desiredLabels := runnerScaleSetLabels(autoscalingRunnerSet)
 	if runnerScaleSet == nil {
-		labels := []scaleset.Label{
-			{
-				Name: autoscalingRunnerSet.Spec.RunnerScaleSetName,
-				Type: "System",
-			},
-		}
-
-		if labelCount := len(autoscalingRunnerSet.Spec.RunnerScaleSetLabels); labelCount > 0 {
-			unique := make(map[string]bool, labelCount+1)
-			unique[autoscalingRunnerSet.Spec.RunnerScaleSetName] = true
-
-			for _, label := range autoscalingRunnerSet.Spec.RunnerScaleSetLabels {
-				if _, exists := unique[label]; exists {
-					logger.Info("Duplicate label found. Skipping adding duplicate label to runner scale set", "label", label)
-					continue
-				}
-				labels = append(labels, scaleset.Label{
-					Name: label,
-					Type: "System",
-				})
-				unique[label] = true
-			}
-		}
 		runnerScaleSet, err = actionsClient.CreateRunnerScaleSet(
 			ctx,
 			&scaleset.RunnerScaleSet{
 				Name:          autoscalingRunnerSet.Spec.RunnerScaleSetName,
 				RunnerGroupID: runnerGroupID,
-				Labels:        labels,
+				Labels:        desiredLabels,
 				RunnerSetting: scaleset.RunnerSetting{
 					DisableUpdate: true,
 				},
@@ -598,6 +573,13 @@ func (r *AutoscalingRunnerSetReconciler) createRunnerScaleSet(ctx context.Contex
 		)
 		if err != nil {
 			logger.Error(err, "Failed to create a new runner scale set on Actions service")
+			return ctrl.Result{}, err
+		}
+	} else if !cmp.Equal(runnerScaleSet.Labels, desiredLabels, cmpopts.EquateEmpty()) {
+		runnerScaleSetID := runnerScaleSet.ID
+		runnerScaleSet, err = actionsClient.UpdateRunnerScaleSet(ctx, runnerScaleSetID, &scaleset.RunnerScaleSet{Labels: desiredLabels})
+		if err != nil {
+			logger.Error(err, "Failed to update labels on a reused runner scale set", "runnerScaleSetId", runnerScaleSetID)
 			return ctrl.Result{}, err
 		}
 	}
@@ -617,6 +599,7 @@ func (r *AutoscalingRunnerSetReconciler) createRunnerScaleSet(ctx context.Contex
 	autoscalingRunnerSet.Annotations[AnnotationKeyGitHubRunnerScaleSetName] = runnerScaleSet.Name
 	autoscalingRunnerSet.Annotations[runnerScaleSetIDAnnotationKey] = strconv.Itoa(runnerScaleSet.ID)
 	autoscalingRunnerSet.Annotations[AnnotationKeyGitHubRunnerGroupName] = runnerScaleSet.RunnerGroupName
+	autoscalingRunnerSet.Annotations[AnnotationKeyGitHubRunnerScaleSetLabelsHash] = runnerScaleSetLabelsHash(autoscalingRunnerSet)
 	if err := applyGitHubURLLabels(autoscalingRunnerSet.Spec.GitHubConfigUrl, autoscalingRunnerSet.Labels); err != nil { // should never happen
 		logger.Error(err, "Failed to apply GitHub URL labels")
 		return ctrl.Result{}, err
@@ -632,6 +615,90 @@ func (r *AutoscalingRunnerSetReconciler) createRunnerScaleSet(ctx context.Contex
 		"id", runnerScaleSet.ID,
 		"name", runnerScaleSet.Name,
 		"runnerGroupName", runnerScaleSet.RunnerGroupName)
+	return ctrl.Result{}, nil
+}
+
+func runnerScaleSetLabels(autoscalingRunnerSet *v1alpha1.AutoscalingRunnerSet) []scaleset.Label {
+	runnerScaleSetName := autoscalingRunnerSet.Spec.RunnerScaleSetName
+	if runnerScaleSetName == "" {
+		runnerScaleSetName = autoscalingRunnerSet.Name
+	}
+
+	labelNames := append([]string(nil), autoscalingRunnerSet.Spec.RunnerScaleSetLabels...)
+	slices.Sort(labelNames)
+
+	labels := []scaleset.Label{{Name: runnerScaleSetName, Type: "System"}}
+	unique := map[string]struct{}{runnerScaleSetName: {}}
+	for _, labelName := range labelNames {
+		if _, exists := unique[labelName]; exists {
+			continue
+		}
+		labels = append(labels, scaleset.Label{Name: labelName, Type: "System"})
+		unique[labelName] = struct{}{}
+	}
+
+	return labels
+}
+
+func runnerScaleSetLabelsHash(autoscalingRunnerSet *v1alpha1.AutoscalingRunnerSet) string {
+	return hash.ComputeTemplateHash(runnerScaleSetLabels(autoscalingRunnerSet))
+}
+
+func autoscalingListenersEqual(current, desired *v1alpha1.AutoscalingListener) bool {
+	return cmp.Equal(current.Spec, desired.Spec, cmpopts.EquateEmpty()) &&
+		cmp.Equal(current.Labels, desired.Labels, cmpopts.EquateEmpty()) &&
+		cmp.Equal(current.Annotations, desired.Annotations, cmpopts.EquateEmpty())
+}
+
+func ephemeralRunnerSpecsEqual(current, desired v1alpha1.EphemeralRunnerSpec) bool {
+	return cmp.Equal(current, desired, cmpopts.EquateEmpty())
+}
+
+func (r *AutoscalingRunnerSetReconciler) ephemeralRunnerSetMetadataEqual(current, desired *v1alpha1.EphemeralRunnerSet) bool {
+	desiredLabels := r.filterAndMergeLabels(current.Labels, desired.Labels)
+	desiredAnnotations := r.mergeAnnotations(current.Annotations, annotationsWithoutIntegrityHash(desired.Annotations))
+
+	return cmp.Equal(current.Spec.EphemeralRunnerMetadata, desired.Spec.EphemeralRunnerMetadata, cmpopts.EquateEmpty()) &&
+		maps.Equal(current.Labels, desiredLabels) &&
+		maps.Equal(current.Annotations, desiredAnnotations)
+}
+
+func annotationsWithoutIntegrityHash(annotations map[string]string) map[string]string {
+	filtered := maps.Clone(annotations)
+	delete(filtered, annotationKeyIntegrityHash)
+	return filtered
+}
+
+func (r *AutoscalingRunnerSetReconciler) updateRunnerScaleSetLabels(ctx context.Context, autoscalingRunnerSet *v1alpha1.AutoscalingRunnerSet, desiredHash string, logger logr.Logger) (ctrl.Result, error) {
+	runnerScaleSetID, err := strconv.Atoi(autoscalingRunnerSet.Annotations[runnerScaleSetIDAnnotationKey])
+	if err != nil {
+		logger.Error(err, "Failed to parse runner scale set ID")
+		return ctrl.Result{}, err
+	}
+
+	actionsClient, err := r.GetActionsService(ctx, autoscalingRunnerSet)
+	if err != nil {
+		logger.Error(err, "Failed to initialize Actions service client for updating runner scale set labels")
+		return ctrl.Result{}, err
+	}
+
+	labels := runnerScaleSetLabels(autoscalingRunnerSet)
+	if _, err := actionsClient.UpdateRunnerScaleSet(ctx, runnerScaleSetID, &scaleset.RunnerScaleSet{Labels: labels}); err != nil {
+		logger.Error(err, "Failed to update runner scale set labels", "runnerScaleSetId", runnerScaleSetID)
+		return ctrl.Result{}, err
+	}
+
+	original := autoscalingRunnerSet.DeepCopy()
+	if autoscalingRunnerSet.Annotations == nil {
+		autoscalingRunnerSet.Annotations = map[string]string{}
+	}
+	autoscalingRunnerSet.Annotations[AnnotationKeyGitHubRunnerScaleSetLabelsHash] = desiredHash
+	if err := r.Patch(ctx, autoscalingRunnerSet, client.MergeFrom(original)); err != nil {
+		logger.Error(err, "Failed to record the runner scale set labels hash")
+		return ctrl.Result{}, err
+	}
+
+	logger.Info("Updated runner scale set labels", "runnerScaleSetId", runnerScaleSetID, "labels", labels)
 	return ctrl.Result{}, nil
 }
 
@@ -788,21 +855,8 @@ func (r *AutoscalingRunnerSetReconciler) createEphemeralRunnerSet(ctx context.Co
 }
 
 func (r *AutoscalingRunnerSetReconciler) createAutoScalingListenerForRunnerSet(ctx context.Context, autoscalingRunnerSet *v1alpha1.AutoscalingRunnerSet, ephemeralRunnerSet *v1alpha1.EphemeralRunnerSet, log logr.Logger) (ctrl.Result, error) {
-	var imagePullSecrets []corev1.LocalObjectReference
-	for _, imagePullSecret := range r.DefaultRunnerScaleSetListenerImagePullSecrets {
-		imagePullSecrets = append(imagePullSecrets, corev1.LocalObjectReference{
-			Name: imagePullSecret,
-		})
-	}
-
 	r.ResourceCache.autoscalingListener.Delete(autoscalingRunnerSet)
-	autoscalingListener, err := r.newAutoscalingListener(
-		autoscalingRunnerSet,
-		ephemeralRunnerSet,
-		r.ControllerNamespace,
-		r.DefaultRunnerScaleSetListenerImage,
-		imagePullSecrets,
-	)
+	autoscalingListener, err := r.desiredAutoscalingListener(autoscalingRunnerSet, ephemeralRunnerSet)
 	if err != nil {
 		log.Error(err, "Could not create AutoscalingListener spec")
 		return ctrl.Result{}, err
@@ -816,6 +870,23 @@ func (r *AutoscalingRunnerSetReconciler) createAutoScalingListenerForRunnerSet(c
 
 	log.Info("Created a new AutoscalingListener resource", "name", autoscalingListener.Name, "namespace", autoscalingListener.Namespace)
 	return ctrl.Result{}, nil
+}
+
+func (r *AutoscalingRunnerSetReconciler) desiredAutoscalingListener(autoscalingRunnerSet *v1alpha1.AutoscalingRunnerSet, ephemeralRunnerSet *v1alpha1.EphemeralRunnerSet) (*v1alpha1.AutoscalingListener, error) {
+	var imagePullSecrets []corev1.LocalObjectReference
+	for _, imagePullSecret := range r.DefaultRunnerScaleSetListenerImagePullSecrets {
+		imagePullSecrets = append(imagePullSecrets, corev1.LocalObjectReference{
+			Name: imagePullSecret,
+		})
+	}
+
+	return r.newAutoscalingListener(
+		autoscalingRunnerSet,
+		ephemeralRunnerSet,
+		r.ControllerNamespace,
+		r.DefaultRunnerScaleSetListenerImage,
+		imagePullSecrets,
+	)
 }
 
 // runnerScaleSetGone reports whether the runner scale set recorded on the autoscaling runner set is

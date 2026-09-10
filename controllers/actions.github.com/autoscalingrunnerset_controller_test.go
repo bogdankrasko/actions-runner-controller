@@ -47,6 +47,8 @@ var _ = Describe("Test AutoScalingRunnerSet controller", Ordered, func() {
 	var autoscalingRunnerSet *v1alpha1.AutoscalingRunnerSet
 	var configSecret *corev1.Secret
 	var resourceCache *ResourceCache
+	var runnerScaleSetUpdateRequests []*scaleset.RunnerScaleSet
+	var runnerScaleSetUpdateRequestsLock sync.RWMutex
 
 	var originalBuildVersion string
 	buildVersion := "0.1.0"
@@ -62,6 +64,9 @@ var _ = Describe("Test AutoScalingRunnerSet controller", Ordered, func() {
 
 	BeforeEach(func() {
 		ctx = context.Background()
+		runnerScaleSetUpdateRequestsLock.Lock()
+		runnerScaleSetUpdateRequests = nil
+		runnerScaleSetUpdateRequestsLock.Unlock()
 		autoscalingNS, mgr = createNamespace(GinkgoT(), k8sClient)
 		configSecret = createDefaultSecret(GinkgoT(), k8sClient, autoscalingNS.Name)
 
@@ -98,6 +103,12 @@ var _ = Describe("Test AutoScalingRunnerSet controller", Ordered, func() {
 								return &scaleset.RunnerScaleSet{ID: 1, Name: rs.Name, RunnerGroupID: rs.RunnerGroupID, RunnerGroupName: groupName}, nil
 							}),
 							scalefake.WithUpdateRunnerScaleSetFunc(func(ctx context.Context, scaleSetID int, rs *scaleset.RunnerScaleSet) (*scaleset.RunnerScaleSet, error) {
+								request := *rs
+								request.Labels = append([]scaleset.Label(nil), rs.Labels...)
+								runnerScaleSetUpdateRequestsLock.Lock()
+								runnerScaleSetUpdateRequests = append(runnerScaleSetUpdateRequests, &request)
+								runnerScaleSetUpdateRequestsLock.Unlock()
+
 								// Return a RunnerScaleSet with the group name corresponding to the runner group ID
 								runnerGroupMapLock.RLock()
 								groupName := runnerGroupMap[rs.RunnerGroupID]
@@ -492,6 +503,67 @@ var _ = Describe("Test AutoScalingRunnerSet controller", Ordered, func() {
 	})
 
 	Context("When updating a new AutoScalingRunnerSet", func() {
+		It("updates labels in the Actions service once when scale set labels change", func() {
+			current := new(v1alpha1.AutoscalingRunnerSet)
+			Eventually(
+				func() (string, error) {
+					if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(autoscalingRunnerSet), current); err != nil {
+						return "", err
+					}
+					return current.Annotations[AnnotationKeyGitHubRunnerScaleSetLabelsHash], nil
+				},
+				autoscalingRunnerSetTestTimeout,
+				autoscalingRunnerSetTestInterval,
+			).ShouldNot(BeEmpty(), "initial scale set label hash should be recorded")
+
+			patched := current.DeepCopy()
+			patched.Spec.RunnerScaleSetLabels = []string{"active-label"}
+			Expect(k8sClient.Patch(ctx, patched, client.MergeFrom(current))).To(Succeed())
+			expectedHash := runnerScaleSetLabelsHash(patched)
+
+			countLabelUpdates := func() int {
+				runnerScaleSetUpdateRequestsLock.RLock()
+				defer runnerScaleSetUpdateRequestsLock.RUnlock()
+				count := 0
+				for _, request := range runnerScaleSetUpdateRequests {
+					if request.Labels != nil {
+						count++
+					}
+				}
+				return count
+			}
+
+			Eventually(countLabelUpdates, autoscalingRunnerSetTestTimeout, autoscalingRunnerSetTestInterval).Should(Equal(1))
+			Eventually(
+				func() (string, error) {
+					latest := new(v1alpha1.AutoscalingRunnerSet)
+					if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(autoscalingRunnerSet), latest); err != nil {
+						return "", err
+					}
+					return latest.Annotations[AnnotationKeyGitHubRunnerScaleSetLabelsHash], nil
+				},
+				autoscalingRunnerSetTestTimeout,
+				autoscalingRunnerSetTestInterval,
+			).Should(Equal(expectedHash))
+
+			runnerScaleSetUpdateRequestsLock.RLock()
+			var labelRequest *scaleset.RunnerScaleSet
+			for _, request := range runnerScaleSetUpdateRequests {
+				if request.Labels != nil {
+					labelRequest = request
+					break
+				}
+			}
+			runnerScaleSetUpdateRequestsLock.RUnlock()
+			Expect(labelRequest).NotTo(BeNil())
+			Expect(labelRequest.Labels).To(Equal([]scaleset.Label{
+				{Name: autoscalingRunnerSet.Name, Type: "System"},
+				{Name: "active-label", Type: "System"},
+			}))
+
+			Consistently(countLabelUpdates, 2*time.Second, autoscalingRunnerSetTestInterval).Should(Equal(1), "unchanged labels should not cause repeated Actions API updates")
+		})
+
 		It("updates EphemeralRunnerSet when the runner image changes without touching the Listener", func() {
 			listener := new(v1alpha1.AutoscalingListener)
 			Eventually(
